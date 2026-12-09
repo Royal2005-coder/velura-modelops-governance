@@ -1,0 +1,76 @@
+name: VELURA ModelOps Gate 1, Promptfoo Guardrails & Build/Sign
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  modelops-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+      - name: Lint, M01-M06 ONNX Parity, MRM 17-file Evidence Gate & Promptfoo Evals
+        run: |
+          uv sync --extra dev
+          uv run ruff check src tests evals
+          uv run pytest -v tests/test_feature_contract.py tests/test_models_m01_to_m06.py tests/test_gates_and_evidence_pack.py tests/test_agents_evals_and_sop.py
+          uv run python evals/promptfoo/run_promptfoo_eval.py
+
+  build-scan-sign:
+    needs: modelops-gates
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: agentgateway
+            tag: "1.0.0"
+          - target: readonly-mcp
+            tag: "1.0.0"
+          - target: promotion-bridge
+            tag: "v1.0.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & Push ${{ matrix.target }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: true
+          tags: |
+            ghcr.io/royal2005-coder/${{ matrix.target }}:${{ matrix.tag }}
+            ghcr.io/royal2005-coder/${{ matrix.target }}:${{ github.sha }}
+      - name: Trivy Vulnerability Scan (CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/royal2005-coder/${{ matrix.target }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Install Cosign & Sign Immutable Digest
+        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        uses: sigstore/cosign-installer@v3
+      - name: Sign Image with Cosign Key
+        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD || '' }}
+        run: |
+          cosign sign --key env://COSIGN_PRIVATE_KEY --tlog-upload=false --yes \
+            "ghcr.io/royal2005-coder/${{ matrix.target }}@${{ steps.build.outputs.digest }}"
