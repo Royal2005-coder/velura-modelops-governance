@@ -5,10 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NS: ghcr.io/royal2005-coder
+  # Trivy CLI pinned by version + SHA-256 of the official release tarball (no third-party action in scan path).
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
 
 jobs:
   modelops-gates:
@@ -22,14 +30,15 @@ jobs:
         run: |
           uv sync --extra dev
           uv run ruff check src tests evals
-          uv run pytest -v tests/test_feature_contract.py tests/test_models_m01_to_m06.py tests/test_gates_and_evidence_pack.py tests/test_agents_evals_and_sop.py
+          uv run pytest -v tests/test_feature_contract.py tests/test_models_m01_to_m06.py tests/test_gates_and_evidence_pack.py tests/test_agents_evals_and_sop.py tests/test_drift_api_and_langfuse_bridge.py
           uv run python evals/promptfoo/run_promptfoo_eval.py
 
-  build-scan-sign:
+  build-scan:
     needs: modelops-gates
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: agentgateway
@@ -38,12 +47,18 @@ jobs:
             tag: "1.0.0"
           - target: promotion-bridge
             tag: "v1.0.0"
+          - target: drift-api
+            tag: "1.0.0"
+          - target: langfuse-bridge
+            tag: "1.0.0"
     steps:
+      - name: Free runner disk space (torch/onnx base layer is large)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build & Push ${{ matrix.target }}
@@ -53,24 +68,55 @@ jobs:
           context: .
           target: ${{ matrix.target }}
           push: true
+          provenance: false
           tags: |
-            ghcr.io/royal2005-coder/${{ matrix.target }}:${{ matrix.tag }}
-            ghcr.io/royal2005-coder/${{ matrix.target }}:${{ github.sha }}
-      - name: Trivy Vulnerability Scan (CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+            ${{ env.IMAGE_NS }}/${{ matrix.target }}:${{ matrix.tag }}
+            ${{ env.IMAGE_NS }}/${{ matrix.target }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=${{ matrix.target }}
+      - name: Install pinned Trivy CLI (SHA-256 verified)
+        run: |
+          asset="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL --retry 5 -o "/tmp/${asset}" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${asset}"
+          echo "${TRIVY_SHA256}  /tmp/${asset}" | sha256sum -c -
+          tar -xzf "/tmp/${asset}" -C /usr/local/bin trivy
+          trivy --version
+      - name: Trivy Vulnerability Scan (CRITICAL, fail build)
+        run: |
+          trivy image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress --timeout 15m \
+            "${IMAGE_NS}/${{ matrix.target }}@${{ steps.build.outputs.digest }}"
+
+  # Signing runs in its own job so the COSIGN_PRIVATE_KEY secret is never present in the build/scan job.
+  cosign-sign:
+    needs: build-scan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [agentgateway, readonly-mcp, promotion-bridge, drift-api, langfuse-bridge]
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          image-ref: ghcr.io/royal2005-coder/${{ matrix.target }}@${{ steps.build.outputs.digest }}
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-      - name: Install Cosign & Sign Immutable Digest
-        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
-        uses: sigstore/cosign-installer@v3
-      - name: Sign Image with Cosign Key
-        if: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: "v2.6.6"
+      - name: Resolve immutable digest for this commit
+        id: digest
+        run: |
+          d="$(docker buildx imagetools inspect "${IMAGE_NS}/${{ matrix.target }}:${GITHUB_SHA}" --format '{{json .Manifest}}' | jq -r .digest)"
+          test -n "$d" && echo "digest=${d}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${IMAGE_NS}/${{ matrix.target }}@${d}"
+      - name: Sign image digest with Cosign key (offline, no Rekor upload)
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
-          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD || '' }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
+          if [ -z "${COSIGN_PRIVATE_KEY}" ]; then echo "::error::COSIGN_PRIVATE_KEY secret is not configured"; exit 1; fi
           cosign sign --key env://COSIGN_PRIVATE_KEY --tlog-upload=false --yes \
-            "ghcr.io/royal2005-coder/${{ matrix.target }}@${{ steps.build.outputs.digest }}"
+            "${IMAGE_NS}/${{ matrix.target }}@${{ steps.digest.outputs.digest }}"
