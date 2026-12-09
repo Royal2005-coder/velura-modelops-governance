@@ -26,8 +26,15 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           python-version: "3.12"
+      - name: Fetch sibling GitOps repo (Gate 4 reconciles the real M1 risk-hotpath manifests)
+        run: git clone --depth 1 https://github.com/Royal2005-coder/velura-platform-iac-gitops.git "${GITHUB_WORKSPACE}/../velura-platform-iac-gitops"
+      - name: Install Gate 3/4 CLIs (cosign, trivy, syft, kubeconform; SHA-256 verified)
+        run: |
+          "${GITHUB_WORKSPACE}/../velura-platform-iac-gitops/scripts/install_tools.sh" kubeconform cosign trivy syft
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Lint, M01-M06 ONNX Parity, MRM 17-file Evidence Gate & Promptfoo Evals
         run: |
+          export PATH="$HOME/.local/bin:$PATH"
           uv sync --extra dev
           uv run ruff check src tests evals
           uv run pytest -v tests/test_feature_contract.py tests/test_models_m01_to_m06.py tests/test_gates_and_evidence_pack.py tests/test_agents_evals_and_sop.py tests/test_drift_api_and_langfuse_bridge.py
