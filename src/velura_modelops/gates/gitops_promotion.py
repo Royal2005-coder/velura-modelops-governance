@@ -485,3 +485,22 @@ def create_promotion_webhook_app(
         )
 
     return app
+
+
+def create_promotion_webhook_app_from_env() -> FastAPI:
+    """Zero-arg uvicorn `--factory` entrypoint for the `promotion-bridge` image.
+
+    Env: PROMOTION_GITOPS_DIR (writable working copy of k8s/risk-hotpath, default /tmp/velura-gitops/risk-hotpath),
+    ROLLBACK_SLA_SECONDS (default 60), CHAMPION_VERSION (default v1.0.0), CANDIDATE_VERSION (default v1.1.0).
+    """
+    import os
+
+    gitops_dir = Path(os.environ.get("PROMOTION_GITOPS_DIR", "/tmp/velura-gitops/risk-hotpath"))
+    gitops_dir.mkdir(parents=True, exist_ok=True)
+    slo = SLOPolicy(rollback_sla_seconds=float(os.environ.get("ROLLBACK_SLA_SECONDS", "60")))
+    bridge = GitOpsPromotionBridge(gitops_dir=gitops_dir, slo_policy=slo)
+    return create_promotion_webhook_app(
+        bridge,
+        default_champion_version=os.environ.get("CHAMPION_VERSION", "v1.0.0"),
+        default_candidate_version=os.environ.get("CANDIDATE_VERSION", "v1.1.0"),
+    )

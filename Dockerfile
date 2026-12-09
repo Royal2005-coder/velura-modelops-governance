@@ -38,7 +38,7 @@ CMD ["uvicorn", "velura_modelops.agents.mcp_readonly:create_readonly_mcp_app", "
 
 FROM base AS promotion-bridge
 EXPOSE 8095
-CMD ["uvicorn", "velura_modelops.gates.gitops_promotion:create_promotion_webhook_app", "--factory", "--host", "0.0.0.0", "--port", "8095"]
+CMD ["uvicorn", "velura_modelops.gates.gitops_promotion:create_promotion_webhook_app_from_env", "--factory", "--host", "0.0.0.0", "--port", "8095"]
 
 FROM base AS drift-api
 EXPOSE 8002

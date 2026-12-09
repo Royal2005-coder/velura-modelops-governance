@@ -51,3 +51,14 @@ def test_langfuse_bridge_re_redacts_and_buffers_without_forwarding() -> None:
     assert client.post("/v1/traces", json={"trace_id": "t2", "prompt_redacted": "clean"}).status_code == 200
     stats = client.get("/v1/traces/stats").json()
     assert stats["received"] == 2 and stats["buffered"] == 2 and stats["redactions_applied"] == 1
+
+
+def test_promotion_bridge_zero_arg_factory_for_container(tmp_path, monkeypatch) -> None:
+    from velura_modelops.gates.gitops_promotion import create_promotion_webhook_app_from_env
+
+    monkeypatch.setenv("PROMOTION_GITOPS_DIR", str(tmp_path / "risk-hotpath"))
+    monkeypatch.setenv("ROLLBACK_SLA_SECONDS", "60")
+    client = TestClient(create_promotion_webhook_app_from_env())
+    assert client.get("/healthz").json()["status"] == "ok"
+    resp = client.post("/v1/webhooks/alertmanager-rollback", json={"status": "firing", "alerts": []})
+    assert resp.status_code == 200 and resp.json()["rolled_back"] is False
